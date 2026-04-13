@@ -1,0 +1,134 @@
+Here's your complete technical blueprint. I'll walk through each layer with diagrams, then give you the full implementation roadmap.
+
+---
+
+## Architecture overview
+
+The system has four distinct layers: **Ingestion → Storage → API → UI**. Data flows one way during indexing; query time is bidirectional.Click any node above to drill into that component. Now let's go layer by layer.
+
+---
+
+## 1. Backend stack recommendation
+
+**Vector database** — start with **Chroma** (local, zero-config, Python-native). It runs embedded in your process with no infrastructure overhead. When you need cloud scale or multi-user concurrency, migrate to **Weaviate** (generous free tier, hybrid BM25 + vector search built in). Skip Pinecone for now — it's managed but proprietary, and the free tier limits collections. Milvus is excellent but operationally heavier than a solo project needs early on.
+
+**Embedding model** — use `all-MiniLM-L6-v2` from `sentence-transformers`. It produces 384-dimensional embeddings, runs entirely locally (no API costs), handles paragraph-length text well, and is fast enough to re-embed your corpus in minutes. Upgrade to `all-mpnet-base-v2` (768-dim, higher quality) once you have a working pipeline. Only consider OpenAI `text-embedding-3-small` if you need multilingual support or want to avoid local GPU setup.
+
+**API framework** — **FastAPI** (Python). Auto-generates OpenAPI docs, async support, excellent Pydantic validation, and the same language as your embedding/database code. No context switching.
+
+**Supporting tools:**
+- `pymupdf` or `pypdf` for PDF parsing
+- `langchain` (optional) for chunking utilities — or write your own, it's ~50 lines
+- `celery` + `redis` for async ingestion jobs (Phase 2)
+- `SQLite` for chunk metadata and audit logs (lightweight, no infra)
+
+---
+
+## 2. Data pipeline**Step-by-step details:**
+
+**① Parse** — Use `pymupdf` for PDFs (preserves paragraph breaks), `markdown-it-py` for `.md`, and plain `open()` for `.txt`. Detect format by extension. Extract raw text and retain headings as chapter-boundary signals.
+
+**② Clean** — Strip HTML tags, collapse whitespace, normalize Unicode (NFKC). Remove page headers/footers using regex heuristics (line length < 20 chars, all-caps, page numbers). Keep sentence-ending punctuation intact — it helps chunking.
+
+**③ Chunk** — Use a sliding window: 200 tokens per chunk, 20-token overlap. Never split mid-sentence. A simple implementation uses `nltk.sent_tokenize` to get sentences, then greedily pack them until the token budget (approximated as `len(text.split()) * 1.3`) is full, then step forward by 180 tokens.
+
+**④ Embed** — Batch process with `sentence_transformers.SentenceTransformer('all-MiniLM-L6-v2').encode(chunks, batch_size=64, show_progress_bar=True)`. Normalize vectors (`normalize_embeddings=True`) for cosine similarity.
+
+**⑤ Enrich metadata** — Each chunk gets: `chunk_id` (UUID), `source_file`, `chapter_title`, `chapter_index`, `chunk_index`, `char_offset`, `token_count`, `created_at`.
+
+**⑥ Upsert** — Insert vectors + metadata into Chroma collection. Use `upsert` (not `add`) so re-running the pipeline is idempotent. Store the raw text in the metadata payload — Chroma lets you retrieve it directly without a separate database.
+
+---
+
+## 3. API design
+
+Three core endpoints, all under a `/v1` prefix, served by FastAPI.
+
+**`POST /v1/search`** — the main workhorse
+```
+Request:
+{
+  "query": "the wolf crossed the frozen river at dawn",
+  "top_k": 10,
+  "filters": {
+    "chapter_index": [1, 2, 3],   // optional
+    "min_score": 0.65              // optional, 0–1
+  }
+}
+
+Response:
+{
+  "results": [
+    {
+      "chunk_id": "uuid-...",
+      "text": "As the first light broke over the mountains, ...",
+      "score": 0.91,
+      "metadata": {
+        "chapter_title": "The Forest Crossing",
+        "chapter_index": 2,
+        "chunk_index": 14,
+        "source_file": "storybook.pdf"
+      }
+    }
+  ],
+  "query_embedding_ms": 12,
+  "search_ms": 4
+}
+```
+
+**`GET /v1/content/{chunk_id}`** — full paragraph + neighbors
+```
+Response:
+{
+  "chunk_id": "uuid-...",
+  "text": "...",
+  "prev_chunk_id": "uuid-...",
+  "next_chunk_id": "uuid-...",
+  "metadata": { ... }
+}
+```
+`prev_chunk_id` and `next_chunk_id` allow the UI to navigate linearly through the story after jumping to a result. Store the ordering in SQLite during ingestion.
+
+**`POST /v1/suggest`** — next-event prediction (Phase 2)
+```
+Request:
+{ "chunk_id": "uuid-...", "context_window": 3 }
+
+Response:
+{
+  "suggestions": [
+    { "chunk_id": "uuid-...", "text": "...", "score": 0.82 }
+  ]
+}
+```
+Implementation: embed the last `context_window` chunks concatenated, query for top-k similar, exclude the source document to force cross-story suggestions — or keep same-source if you want "what happens next in this story."
+
+---
+
+## 4. Frontend UI/UX**UI design decisions explained:**
+
+The score badge uses a traffic-light color scheme (green ≥ 0.8, amber 0.65–0.8, gray < 0.65) so users can triage relevance at a glance. The progress bar below each card reinforces the same signal without relying on color alone — accessible for colorblind users.
+
+The **highlighted span** (warm background on a key phrase) shows which part of the chunk semantically matched — you generate this client-side by comparing the query tokens against chunk tokens using TF-IDF or simple overlap, not from the vector search itself.
+
+Each card has a **"Similar" button** that re-queries using the chunk text rather than the original query — great for browsing by semantic neighborhood. The "Suggest next" on lower-scored results directs to the `/suggest` endpoint.
+
+The **reader view** (clicking a card) opens a slide-in panel showing the full paragraph with `prev_chunk` and `next_chunk` navigation buttons, keeping the result list visible on the left. On mobile this becomes a full-screen view. Use React with `react-router` for state; the URL encodes `?chunk=<id>` so results are shareable.
+
+**Tech stack for UI:** React + Vite + TanStack Query for data fetching + Tailwind CSS. TanStack Query handles caching, deduplication, and loading states — critical for a search UI where users type quickly.
+
+---
+
+## 5. Implementation roadmap---
+
+## Key architectural decisions summarized
+
+**Why Chroma first, not Pinecone?** Chroma runs in-process — no API key, no network latency, no cost. A typical storybook (50k–500k words) produces 500–5000 chunks, which Chroma handles trivially. You only need distributed vector infrastructure when you have millions of chunks or multiple concurrent users — that's a Phase 5 problem.
+
+**Why not LangChain for the core?** LangChain is great for prototyping but introduces opaque abstractions that make debugging hard. Write the chunker and embedding loop directly — it's ~60 lines of Python and you'll understand every failure mode. Pull in LangChain later for specific utilities like document loaders if needed.
+
+**Chunk size tradeoffs:** 200 tokens is a strong default for narrative text. Shorter chunks (50–100 tokens) give more precise matches but lose narrative context. Longer chunks (400+ tokens) capture more context but dilute the semantic signal. The 20-token overlap prevents queries that straddle chunk boundaries from missing both halves.
+
+**Hybrid search (Phase 4):** Pure vector search misses exact keyword matches — if a user searches for a character's exact name, BM25 outperforms cosine similarity. Combining both (with a simple linear blend like `score = 0.7 * vector_score + 0.3 * bm25_score`) is the single highest-impact quality improvement after the baseline works.
+
+**Cross-encoder re-ranking (Phase 5):** Your bi-encoder (MiniLM) is fast but imprecise. A cross-encoder takes your top-10 results and your original query together and rescores them with much higher accuracy — trading latency for precision. Use `cross-encoder/ms-marco-MiniLM-L-6-v2` from HuggingFace. Only run it on the top-10, not the full corpus.
